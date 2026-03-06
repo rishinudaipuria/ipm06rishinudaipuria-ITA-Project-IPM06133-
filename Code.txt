@@ -1,0 +1,402 @@
+# ============================================================
+#  Problem 3: Air Quality Monitoring & Pollution Level Prediction
+#  Dataset : who_aap_2021_v9_11august2022.xlsx  (WHO AAP 2022)
+#  Paste this entire file into a Google Colab notebook and run.
+# ============================================================
+
+# ── 0. Install / Import ──────────────────────────────────────
+!pip install xgboost openpyxl --quiet
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+warnings.filterwarnings('ignore')
+
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (accuracy_score, f1_score,
+                             confusion_matrix, classification_report)
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.cluster import DBSCAN
+from xgboost import XGBClassifier
+
+plt.rcParams['figure.figsize'] = (10, 6)
+plt.rcParams['axes.spines.top']   = False
+plt.rcParams['axes.spines.right'] = False
+
+# ── 1. Load Dataset ──────────────────────────────────────────
+from google.colab import files
+uploaded = files.upload()   # upload: who_aap_2021_v9_11august2022.xlsx
+
+import io
+filename = list(uploaded.keys())[0]
+df = pd.read_excel(io.BytesIO(uploaded[filename]),
+                   sheet_name='AAP_2022_city_v9')
+
+print("Shape:", df.shape)
+print("\nColumns:", df.columns.tolist())
+df.head()
+
+# ── 2. Select Relevant Columns & Rename ─────────────────────
+df = df[['WHO Region', 'WHO Country Name', 'City or Locality',
+         'Measurement Year', 'PM2.5 (μg/m3)',
+         'PM10 (μg/m3)', 'NO2 (μg/m3)']].copy()
+
+df.rename(columns={
+    'WHO Region'         : 'Region',
+    'WHO Country Name'   : 'Country',
+    'City or Locality'   : 'City',
+    'Measurement Year'   : 'Year',
+    'PM2.5 (μg/m3)'      : 'PM25',
+    'PM10 (μg/m3)'       : 'PM10',
+    'NO2 (μg/m3)'        : 'NO2'
+}, inplace=True)
+
+print("\nRenamed columns:", df.columns.tolist())
+
+# ── 3. Missing Value Treatment ───────────────────────────────
+print("\n=== Missing Values Before Treatment ===")
+print(df.isnull().sum())
+
+# Drop rows where ALL three pollutants are missing (unusable)
+df.dropna(subset=['PM25', 'PM10', 'NO2'], how='all', inplace=True)
+
+# Fill remaining missing pollutant values with column median
+for col in ['PM25', 'PM10', 'NO2']:
+    df[col].fillna(df[col].median(), inplace=True)
+
+# Fill missing Year with mode
+df['Year'].fillna(df['Year'].mode()[0], inplace=True)
+
+df.reset_index(drop=True, inplace=True)
+print("\n=== Missing Values After Treatment ===")
+print(df.isnull().sum())
+print(f"\nFinal dataset size: {df.shape[0]} rows")
+
+# ── 4. Exploratory Data Analysis ────────────────────────────
+print("\n=== Basic Statistics ===")
+print(df[['PM25', 'PM10', 'NO2']].describe().round(2))
+
+# Distribution of pollutants
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+for ax, col, color in zip(axes, ['PM25', 'PM10', 'NO2'],
+                           ['#e74c3c', '#f39c12', '#3498db']):
+    ax.hist(df[col], bins=50, color=color, edgecolor='black', alpha=0.8)
+    ax.set_title(f'{col} Distribution', fontweight='bold')
+    ax.set_xlabel(f'{col} (μg/m³)')
+    ax.set_ylabel('Count')
+plt.suptitle('Pollutant Distributions', fontsize=14, fontweight='bold')
+plt.tight_layout()
+plt.show()
+
+# Top 10 most polluted countries (by average PM25)
+top10 = (df.groupby('Country')['PM25']
+           .mean()
+           .sort_values(ascending=False)
+           .head(10))
+
+plt.figure(figsize=(12, 5))
+top10.plot(kind='bar', color='#e74c3c', edgecolor='black')
+plt.title('Top 10 Most Polluted Countries (Avg PM2.5)', fontweight='bold')
+plt.ylabel('Average PM2.5 (μg/m³)')
+plt.xticks(rotation=30, ha='right')
+plt.tight_layout()
+plt.show()
+
+# PM25 trend over years
+yearly = df.groupby('Year')['PM25'].mean().reset_index()
+plt.figure(figsize=(12, 5))
+plt.plot(yearly['Year'], yearly['PM25'], marker='o',
+         color='#e74c3c', linewidth=2)
+plt.title('Global Average PM2.5 Over Years', fontweight='bold')
+plt.xlabel('Year')
+plt.ylabel('Average PM2.5 (μg/m³)')
+plt.tight_layout()
+plt.show()
+
+# Correlation heatmap
+plt.figure(figsize=(7, 5))
+corr = df[['PM25', 'PM10', 'NO2', 'Year']].corr()
+sns.heatmap(corr, annot=True, fmt='.2f', cmap='coolwarm',
+            linewidths=0.5, vmin=-1, vmax=1)
+plt.title('Feature Correlation Heatmap', fontweight='bold')
+plt.tight_layout()
+plt.show()
+
+# ── 5. Create Pollution Categories ───────────────────────────
+# WHO guideline-based thresholds for PM2.5
+def categorize_pollution(pm25):
+    if pm25 <= 15:
+        return 'Low'
+    elif pm25 <= 45:
+        return 'Moderate'
+    else:
+        return 'High'
+
+df['Pollution_Level'] = df['PM25'].apply(categorize_pollution)
+
+print("\n=== Pollution Category Distribution ===")
+print(df['Pollution_Level'].value_counts())
+
+palette = {'Low': '#2ecc71', 'Moderate': '#f39c12', 'High': '#e74c3c'}
+
+plt.figure(figsize=(7, 5))
+order = ['Low', 'Moderate', 'High']
+counts = df['Pollution_Level'].value_counts()[order]
+bars = plt.bar(order, counts,
+               color=[palette[o] for o in order], edgecolor='black')
+for bar in bars:
+    plt.text(bar.get_x() + bar.get_width()/2,
+             bar.get_height() + 30,
+             str(int(bar.get_height())), ha='center', fontweight='bold')
+plt.title('Pollution Level Distribution', fontweight='bold')
+plt.ylabel('Count')
+plt.tight_layout()
+plt.show()
+
+# Boxplots per pollution level
+fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+for ax, col in zip(axes, ['PM25', 'PM10', 'NO2']):
+    sns.boxplot(data=df, x='Pollution_Level', y=col,
+                order=order, palette=palette, ax=ax)
+    ax.set_title(f'{col} by Pollution Level', fontweight='bold')
+plt.suptitle('Pollutant Levels by Category', fontsize=14, fontweight='bold')
+plt.tight_layout()
+plt.show()
+
+# ── 6. Encode Region & Normalise Features ────────────────────
+le_region = LabelEncoder()
+df['Region_Enc'] = le_region.fit_transform(df['Region'].astype(str))
+
+feature_cols = ['PM10', 'NO2', 'Year', 'Region_Enc']
+X = df[feature_cols].copy()
+
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+
+le_target = LabelEncoder()
+y = le_target.fit_transform(df['Pollution_Level'])
+print("\nClass mapping:", dict(zip(le_target.classes_,
+                                   le_target.transform(le_target.classes_))))
+
+# ── 7. DBSCAN Anomaly Detection ──────────────────────────────
+print("\n=== DBSCAN Anomaly Detection ===")
+
+dbscan = DBSCAN(eps=1.2, min_samples=8)
+db_labels = dbscan.fit_predict(X_scaled)
+
+n_clusters = len(set(db_labels)) - (1 if -1 in db_labels else 0)
+n_noise    = np.sum(db_labels == -1)
+print(f"Clusters found : {n_clusters}")
+print(f"Anomalies      : {n_noise} ({n_noise/len(db_labels)*100:.2f}%)")
+
+df['Is_Anomaly'] = (db_labels == -1).astype(int)
+
+# Visualise anomalies
+plt.figure(figsize=(10, 6))
+colors = np.where(db_labels == -1, '#e74c3c', 'steelblue')
+plt.scatter(X_scaled[:, 0], X_scaled[:, 1],
+            c=colors, alpha=0.4, s=15)
+plt.scatter([], [], c='#e74c3c',   label=f'Anomaly ({n_noise})', s=60)
+plt.scatter([], [], c='steelblue', label='Normal',               s=60)
+plt.xlabel('PM10 (scaled)')
+plt.ylabel('NO2 (scaled)')
+plt.title('DBSCAN: Anomaly Detection in WHO Air Quality Data',
+          fontsize=13, fontweight='bold')
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Anomalies per pollution level
+print("\n=== Anomalies per Pollution Level ===")
+print(pd.crosstab(df['Pollution_Level'], df['Is_Anomaly'],
+                  colnames=['Is Anomaly']))
+
+# ── 8. Prepare Train / Test Splits ───────────────────────────
+# Without anomaly flag
+X_train, X_test, y_train, y_test = train_test_split(
+    X_scaled, y, test_size=0.2, random_state=42, stratify=y)
+
+# With anomaly flag
+X_aug   = np.hstack([X_scaled,
+                     df['Is_Anomaly'].values.reshape(-1, 1)])
+Xa_train, Xa_test, ya_train, ya_test = train_test_split(
+    X_aug, y, test_size=0.2, random_state=42, stratify=y)
+
+# ── 9. Evaluation Helper ─────────────────────────────────────
+def evaluate_model(name, model, X_tr, y_tr, X_te, y_te, results_list):
+    model.fit(X_tr, y_tr)
+    y_pred = model.predict(X_te)
+    acc = accuracy_score(y_te, y_pred)
+    f1  = f1_score(y_te, y_pred, average='weighted')
+    results_list.append({'Model': name,
+                         'Accuracy': round(acc, 4),
+                         'F1-Score': round(f1, 4)})
+    print(f"\n{'='*55}")
+    print(f"  {name}")
+    print(f"{'='*55}")
+    print(f"  Accuracy : {acc:.4f}   |   F1-Score : {f1:.4f}")
+    print(classification_report(y_te, y_pred,
+                                target_names=le_target.classes_))
+    # Confusion matrix
+    cm = confusion_matrix(y_te, y_pred)
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=le_target.classes_,
+                yticklabels=le_target.classes_)
+    plt.title(f'Confusion Matrix – {name}', fontweight='bold')
+    plt.ylabel('True Label')
+    plt.xlabel('Predicted Label')
+    plt.tight_layout()
+    plt.show()
+    return model
+
+# ── 10. Train Models WITHOUT Anomaly Flag ────────────────────
+print("\n\n" + "#"*60)
+print("   MODELS WITHOUT ANOMALY FLAG")
+print("#"*60)
+
+results_no = []
+
+evaluate_model('Decision Tree (no anomaly)',
+    DecisionTreeClassifier(max_depth=8, random_state=42),
+    X_train, y_train, X_test, y_test, results_no)
+
+evaluate_model('XGBoost (no anomaly)',
+    XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1,
+                  use_label_encoder=False, eval_metric='mlogloss',
+                  random_state=42),
+    X_train, y_train, X_test, y_test, results_no)
+
+evaluate_model('Neural Network (no anomaly)',
+    MLPClassifier(hidden_layer_sizes=(128, 64, 32), activation='relu',
+                  max_iter=500, early_stopping=True, random_state=42),
+    X_train, y_train, X_test, y_test, results_no)
+
+# ── 11. Train Models WITH Anomaly Flag ───────────────────────
+print("\n\n" + "#"*60)
+print("   MODELS WITH ANOMALY FLAG")
+print("#"*60)
+
+results_yes = []
+
+evaluate_model('Decision Tree (with anomaly)',
+    DecisionTreeClassifier(max_depth=8, random_state=42),
+    Xa_train, ya_train, Xa_test, ya_test, results_yes)
+
+xgb_final = evaluate_model('XGBoost (with anomaly)',
+    XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1,
+                  use_label_encoder=False, eval_metric='mlogloss',
+                  random_state=42),
+    Xa_train, ya_train, Xa_test, ya_test, results_yes)
+
+evaluate_model('Neural Network (with anomaly)',
+    MLPClassifier(hidden_layer_sizes=(128, 64, 32), activation='relu',
+                  max_iter=500, early_stopping=True, random_state=42),
+    Xa_train, ya_train, Xa_test, ya_test, results_yes)
+
+# ── 12. Comparison Chart ─────────────────────────────────────
+df_no  = pd.DataFrame(results_no)
+df_yes = pd.DataFrame(results_yes)
+model_names = ['Decision Tree', 'XGBoost', 'Neural Network']
+
+comparison = pd.DataFrame({
+    'Model'              : model_names,
+    'Acc (no anomaly)'   : df_no['Accuracy'].values,
+    'Acc (with anomaly)' : df_yes['Accuracy'].values,
+    'F1 (no anomaly)'    : df_no['F1-Score'].values,
+    'F1 (with anomaly)'  : df_yes['F1-Score'].values,
+})
+comparison['Acc Δ'] = (comparison['Acc (with anomaly)'] -
+                        comparison['Acc (no anomaly)']).round(4)
+comparison['F1 Δ']  = (comparison['F1 (with anomaly)'] -
+                        comparison['F1 (no anomaly)']).round(4)
+
+print("\n=== Performance Comparison ===")
+print(comparison.to_string(index=False))
+
+x, w = np.arange(3), 0.18
+fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+for ax, (c1, c2), label in zip(
+        axes,
+        [('Acc (no anomaly)', 'Acc (with anomaly)'),
+         ('F1 (no anomaly)',  'F1 (with anomaly)')],
+        ['Accuracy', 'F1-Score']):
+
+    b1 = ax.bar(x - w/2, comparison[c1], w, label='Without Anomaly',
+                color='steelblue', edgecolor='black')
+    b2 = ax.bar(x + w/2, comparison[c2], w, label='With Anomaly',
+                color='#e74c3c', edgecolor='black')
+    ax.set_xticks(x)
+    ax.set_xticklabels(model_names, fontsize=11)
+    ax.set_ylim(0, 1.1)
+    ax.set_ylabel(label, fontsize=12)
+    ax.set_title(f'{label}: With vs Without Anomaly Flag',
+                 fontweight='bold')
+    ax.legend()
+    for bar in list(b1) + list(b2):
+        ax.text(bar.get_x() + bar.get_width()/2,
+                bar.get_height() + 0.01,
+                f'{bar.get_height():.3f}', ha='center', fontsize=9)
+
+plt.suptitle('Impact of DBSCAN Anomaly Detection on Performance',
+             fontsize=14, fontweight='bold')
+plt.tight_layout()
+plt.show()
+
+# ── 13. XGBoost Feature Importance ───────────────────────────
+feat_names   = feature_cols + ['Is_Anomaly']
+importances  = xgb_final.feature_importances_
+idx          = np.argsort(importances)[::-1]
+
+plt.figure(figsize=(9, 5))
+plt.bar(range(len(feat_names)),
+        importances[idx], color='steelblue', edgecolor='black')
+plt.xticks(range(len(feat_names)),
+           [feat_names[i] for i in idx], rotation=20, ha='right')
+plt.title('XGBoost Feature Importances (with Anomaly Flag)',
+          fontsize=13, fontweight='bold')
+plt.ylabel('Importance Score')
+plt.tight_layout()
+plt.show()
+
+# ── 14. Regional Analysis ────────────────────────────────────
+region_pm25 = (df.groupby('Region')['PM25']
+                 .mean()
+                 .sort_values(ascending=False))
+
+plt.figure(figsize=(12, 5))
+region_pm25.plot(kind='bar', color='#e74c3c', edgecolor='black', alpha=0.85)
+plt.title('Average PM2.5 by WHO Region', fontsize=13, fontweight='bold')
+plt.ylabel('Average PM2.5 (μg/m³)')
+plt.axhline(15, color='green', linestyle='--', linewidth=1.5,
+            label='WHO Guideline (15 μg/m³)')
+plt.legend()
+plt.xticks(rotation=25, ha='right')
+plt.tight_layout()
+plt.show()
+
+# ── 15. Final Summary ────────────────────────────────────────
+print("\n" + "="*60)
+print("  FINAL SUMMARY")
+print("="*60)
+print("""
+Steps completed:
+  ✔ Loaded WHO AAP 2022 Excel dataset (AAP_2022_city_v9 sheet)
+  ✔ Selected relevant columns: Region, Country, City, Year,
+    PM2.5, PM10, NO2
+  ✔ Missing value treatment (median imputation; dropped all-NaN rows)
+  ✔ Pollution categories: Low / Moderate / High (WHO thresholds)
+  ✔ StandardScaler normalization
+  ✔ DBSCAN anomaly detection to flag pollution spikes
+  ✔ Decision Tree — trained & evaluated
+  ✔ XGBoost        — trained & evaluated
+  ✔ Neural Network — trained & evaluated
+  ✔ Accuracy, F1-Score, Confusion Matrix for all models
+  ✔ Side-by-side comparison: with vs without anomaly flag
+  ✔ XGBoost feature importance chart
+  ✔ Regional PM2.5 analysis vs WHO guideline
+""")
